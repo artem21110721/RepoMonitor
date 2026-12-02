@@ -25,6 +25,7 @@ public sealed class TrayIconService : IDisposable
 
         _toggleVisibilityItem = new Forms.ToolStripMenuItem("Скрыть виджет", null, (_, _) => ToggleVisibilityRequested?.Invoke(this, EventArgs.Empty));
         var refreshItem = new Forms.ToolStripMenuItem("Обновить сейчас", null, (_, _) => RefreshRequested?.Invoke(this, EventArgs.Empty));
+        var settingsItem = new Forms.ToolStripMenuItem("Настройки источников...", null, (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty));
         _alwaysOnTopItem = new Forms.ToolStripMenuItem("Поверх всех окон", null, (_, _) => ToggleAlwaysOnTopRequested?.Invoke(this, EventArgs.Empty));
         _pinnedItem = new Forms.ToolStripMenuItem("Закрепить позицию", null, (_, _) => TogglePinnedRequested?.Invoke(this, EventArgs.Empty));
         var resetPositionItem = new Forms.ToolStripMenuItem("Сбросить позицию окна", null, (_, _) => ResetPositionRequested?.Invoke(this, EventArgs.Empty));
@@ -32,6 +33,7 @@ public sealed class TrayIconService : IDisposable
 
         _menu.Items.Add(_toggleVisibilityItem);
         _menu.Items.Add(refreshItem);
+        _menu.Items.Add(settingsItem);
         _menu.Items.Add(new Forms.ToolStripSeparator());
         _menu.Items.Add(_alwaysOnTopItem);
         _menu.Items.Add(_pinnedItem);
@@ -52,6 +54,7 @@ public sealed class TrayIconService : IDisposable
 
     public event EventHandler? ToggleVisibilityRequested;
     public event EventHandler? RefreshRequested;
+    public event EventHandler? SettingsRequested;
     public event EventHandler? ToggleAlwaysOnTopRequested;
     public event EventHandler? TogglePinnedRequested;
     public event EventHandler? ResetPositionRequested;
