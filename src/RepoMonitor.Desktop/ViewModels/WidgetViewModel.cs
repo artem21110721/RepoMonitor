@@ -1,30 +1,59 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Threading;
 using RepoMonitor.Core.Models;
+using RepoMonitor.Core.Services;
 using RepoMonitor.Desktop.Mvvm;
+using RepoMonitor.Desktop.Services;
 
 namespace RepoMonitor.Desktop.ViewModels;
 
-public sealed class WidgetViewModel : ObservableObject
+public sealed class WidgetViewModel : ObservableObject, IDisposable
 {
+    private const int MaxVisibleActivities = 60;
+
+    private readonly DesktopMonitorHost? _monitorHost;
+    private readonly Dispatcher? _dispatcher;
     private readonly Func<Task>? _refreshHandler;
+
     private bool _isSyncing;
     private bool _isAlwaysOnTop;
     private bool _isPinned;
     private string _statusSummary = "Готов к мониторингу";
     private string? _lastErrorMessage;
+    private DateTimeOffset? _lastUpdatedAt;
+    private bool _disposed;
 
     public WidgetViewModel(Func<Task>? refreshHandler = null)
+        : this(monitorHost: null, dispatcher: Application.Current?.Dispatcher, refreshHandler: refreshHandler)
     {
+    }
+
+    public WidgetViewModel(DesktopMonitorHost? monitorHost, Dispatcher? dispatcher = null, Func<Task>? refreshHandler = null)
+    {
+        _monitorHost = monitorHost;
+        _dispatcher = dispatcher ?? Application.Current?.Dispatcher;
         _refreshHandler = refreshHandler;
+
         RefreshCommand = new AsyncRelayCommand(RefreshAsync, onException: ex => LastErrorMessage = ex.Message);
         ToggleAlwaysOnTopCommand = new RelayCommand(() => IsAlwaysOnTop = !IsAlwaysOnTop);
         TogglePinnedCommand = new RelayCommand(() => IsPinned = !IsPinned);
         OpenSettingsCommand = new RelayCommand(() => SettingsRequested?.Invoke(this, EventArgs.Empty));
         HideToTrayCommand = new RelayCommand(() => HideToTrayRequested?.Invoke(this, EventArgs.Empty));
         OpenActivityCommand = new RelayCommand(OpenActivity, p => p is ActivityItem i && !string.IsNullOrWhiteSpace(i.Url));
+
+        if (_monitorHost is not null)
+        {
+            _monitorHost.SyncStateChanged += OnHostSyncStateChanged;
+            _monitorHost.RepositoryStatusChanged += OnHostRepositoryStatusChanged;
+            _monitorHost.ActivitiesAdded += OnHostActivitiesAdded;
+            _monitorHost.ConfigurationApplied += OnHostConfigurationApplied;
+        }
     }
 
     public event EventHandler? SettingsRequested;
@@ -46,6 +75,25 @@ public sealed class WidgetViewModel : ObservableObject
     public string StatusSummary { get => _statusSummary; private set => SetProperty(ref _statusSummary, value); }
     public string? LastErrorMessage { get => _lastErrorMessage; private set => SetProperty(ref _lastErrorMessage, value); }
 
+    public void SyncFromHost()
+    {
+        if (_monitorHost is null)
+        {
+            return;
+        }
+
+        RunOnUiThread(() =>
+        {
+            IReadOnlyList<TrackedRepository> repos = _monitorHost.GetRepositories();
+            IReadOnlyList<ActivityItem> activities = _monitorHost.GetActivities();
+            int configuredSourcesCount = _monitorHost.CurrentConfig.Sources?.Count ?? 0;
+
+            ReconcileRepositories(repos);
+            ReconcileActivities(activities, repos);
+            UpdateStatusText(configuredSourcesCount);
+        });
+    }
+
     public void LoadPreviewData()
     {
         Repositories.Clear();
@@ -65,6 +113,23 @@ public sealed class WidgetViewModel : ObservableObject
 
     private async Task RefreshAsync()
     {
+        if (_monitorHost is not null)
+        {
+            LastErrorMessage = null;
+            try
+            {
+                await _monitorHost.TriggerRefreshAsync();
+                SyncFromHost();
+            }
+            catch (Exception ex)
+            {
+                LastErrorMessage = ex.Message;
+                StatusSummary = "Ошибка синхронизации";
+            }
+
+            return;
+        }
+
         IsSyncing = true;
         LastErrorMessage = null;
         StatusSummary = "Синхронизация...";
@@ -82,11 +147,146 @@ public sealed class WidgetViewModel : ObservableObject
         finally { IsSyncing = false; }
     }
 
+    private void OnHostSyncStateChanged(object? sender, bool isSyncing)
+    {
+        RunOnUiThread(() =>
+        {
+            IsSyncing = isSyncing;
+            if (isSyncing)
+            {
+                StatusSummary = "Синхронизация...";
+                return;
+            }
+
+            _lastUpdatedAt = DateTimeOffset.Now;
+            SyncFromHost();
+        });
+    }
+
+    private void OnHostRepositoryStatusChanged(object? sender, RepositoryStatusChangedEventArgs e)
+        => SyncFromHost();
+
+    private void OnHostActivitiesAdded(object? sender, ActivitiesAddedEventArgs e)
+        => SyncFromHost();
+
+    private void OnHostConfigurationApplied(object? sender, EventArgs e)
+        => SyncFromHost();
+
+    private void ReconcileRepositories(IReadOnlyList<TrackedRepository> freshRepos)
+    {
+        HashSet<string> activeIds = freshRepos.Select(r => r.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = Repositories.Count - 1; i >= 0; i--)
+        {
+            if (!activeIds.Contains(Repositories[i].Id))
+            {
+                Repositories.RemoveAt(i);
+            }
+        }
+
+        Dictionary<string, RepositoryStatusItemViewModel> existingMap = Repositories
+            .ToDictionary(r => r.Id, StringComparer.OrdinalIgnoreCase);
+
+        foreach (TrackedRepository repo in freshRepos.OrderBy(r => r.Platform).ThenBy(r => r.ShortName, StringComparer.OrdinalIgnoreCase))
+        {
+            if (existingMap.TryGetValue(repo.Id, out RepositoryStatusItemViewModel? vm))
+            {
+                vm.UpdateFrom(repo);
+            }
+            else
+            {
+                Repositories.Add(new RepositoryStatusItemViewModel(repo));
+            }
+        }
+    }
+
+    private void ReconcileActivities(IReadOnlyList<ActivityItem> allActivities, IReadOnlyList<TrackedRepository> activeRepos)
+    {
+        HashSet<string> activeKeys = activeRepos
+            .Select(r => $"{r.Platform}:{r.FullName}")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        List<ActivityItem> visible = allActivities
+            .Where(a => activeKeys.Contains($"{a.Platform}:{a.RepositoryFullName}"))
+            .Take(MaxVisibleActivities)
+            .ToList();
+
+        if (Activities.Count == visible.Count && Activities.SequenceEqual(visible))
+        {
+            return;
+        }
+
+        Activities.Clear();
+        foreach (ActivityItem item in visible)
+        {
+            Activities.Add(item);
+        }
+    }
+
+    private void UpdateStatusText(int configuredSourcesCount)
+    {
+        RepositoryStatusItemViewModel? errorRepo = Repositories.FirstOrDefault(r =>
+            r.Status is RepositoryStatus.Unauthorized
+                or RepositoryStatus.RateLimited
+                or RepositoryStatus.NotFound
+                or RepositoryStatus.NetworkError);
+
+        LastErrorMessage = errorRepo is null
+            ? null
+            : $"{errorRepo.ShortName}: {errorRepo.StatusMessage ?? errorRepo.Status.ToString()}";
+
+        if (IsSyncing)
+        {
+            StatusSummary = "Синхронизация...";
+            return;
+        }
+
+        if (configuredSourcesCount == 0)
+        {
+            StatusSummary = "Нет источников — откройте ⚙";
+            return;
+        }
+
+        string timePart = _lastUpdatedAt.HasValue
+            ? $"Обновлено {_lastUpdatedAt.Value.ToLocalTime():HH:mm:ss} • "
+            : string.Empty;
+
+        StatusSummary = $"{timePart}Репо: {Repositories.Count} • Событий: {Activities.Count}";
+    }
+
+    private void RunOnUiThread(Action action)
+    {
+        if (_dispatcher is null || _dispatcher.CheckAccess())
+        {
+            action();
+            return;
+        }
+
+        _dispatcher.BeginInvoke(action);
+    }
+
     private void OpenActivity(object? parameter)
     {
         if (parameter is not ActivityItem item || !Uri.TryCreate(item.Url, UriKind.Absolute, out Uri? uri)) return;
         if (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) return;
         try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); }
         catch (Exception ex) { LastErrorMessage = $"Ошибка открытия ссылки: {ex.Message}"; }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        if (_monitorHost is not null)
+        {
+            _monitorHost.SyncStateChanged -= OnHostSyncStateChanged;
+            _monitorHost.RepositoryStatusChanged -= OnHostRepositoryStatusChanged;
+            _monitorHost.ActivitiesAdded -= OnHostActivitiesAdded;
+            _monitorHost.ConfigurationApplied -= OnHostConfigurationApplied;
+        }
     }
 }
