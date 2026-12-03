@@ -26,6 +26,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     private bool _isPinned;
     private string _statusSummary = "Готов к мониторингу";
     private string? _lastErrorMessage;
+    private string? _lastErrorToolTip;
     private DateTimeOffset? _lastUpdatedAt;
     private bool _disposed;
 
@@ -40,7 +41,11 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         _dispatcher = dispatcher ?? Application.Current?.Dispatcher;
         _refreshHandler = refreshHandler;
 
-        RefreshCommand = new AsyncRelayCommand(RefreshAsync, onException: ex => LastErrorMessage = ex.Message);
+        RefreshCommand = new AsyncRelayCommand(RefreshAsync, onException: ex =>
+        {
+            LastErrorMessage = ex.Message;
+            LastErrorToolTip = ex.Message;
+        });
         ToggleAlwaysOnTopCommand = new RelayCommand(() => IsAlwaysOnTop = !IsAlwaysOnTop);
         TogglePinnedCommand = new RelayCommand(() => IsPinned = !IsPinned);
         OpenSettingsCommand = new RelayCommand(() => SettingsRequested?.Invoke(this, EventArgs.Empty));
@@ -74,6 +79,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     public bool IsPinned { get => _isPinned; set => SetProperty(ref _isPinned, value); }
     public string StatusSummary { get => _statusSummary; private set => SetProperty(ref _statusSummary, value); }
     public string? LastErrorMessage { get => _lastErrorMessage; private set => SetProperty(ref _lastErrorMessage, value); }
+    public string? LastErrorToolTip { get => _lastErrorToolTip; private set => SetProperty(ref _lastErrorToolTip, value); }
 
     public void SyncFromHost()
     {
@@ -116,6 +122,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         if (_monitorHost is not null)
         {
             LastErrorMessage = null;
+            LastErrorToolTip = null;
             try
             {
                 await _monitorHost.TriggerRefreshAsync();
@@ -124,6 +131,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
             catch (Exception ex)
             {
                 LastErrorMessage = ex.Message;
+                LastErrorToolTip = ex.Message;
                 StatusSummary = "Ошибка синхронизации";
             }
 
@@ -132,6 +140,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
 
         IsSyncing = true;
         LastErrorMessage = null;
+        LastErrorToolTip = null;
         StatusSummary = "Синхронизация...";
         try
         {
@@ -142,6 +151,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             LastErrorMessage = ex.Message;
+            LastErrorToolTip = ex.Message;
             StatusSummary = "Ошибка синхронизации";
         }
         finally { IsSyncing = false; }
@@ -225,15 +235,29 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
 
     private void UpdateStatusText(int configuredSourcesCount)
     {
-        RepositoryStatusItemViewModel? errorRepo = Repositories.FirstOrDefault(r =>
-            r.Status is RepositoryStatus.Unauthorized
+        List<RepositoryStatusItemViewModel> errorRepos = Repositories
+            .Where(r => r.Status is RepositoryStatus.Unauthorized
                 or RepositoryStatus.RateLimited
                 or RepositoryStatus.NotFound
-                or RepositoryStatus.NetworkError);
+                or RepositoryStatus.NetworkError)
+            .ToList();
 
-        LastErrorMessage = errorRepo is null
-            ? null
-            : $"{errorRepo.ShortName}: {errorRepo.StatusMessage ?? errorRepo.Status.ToString()}";
+        if (errorRepos.Count == 0)
+        {
+            LastErrorMessage = null;
+            LastErrorToolTip = null;
+        }
+        else
+        {
+            RepositoryStatusItemViewModel primary = errorRepos[0];
+            string extraCount = errorRepos.Count > 1 ? $" (+{errorRepos.Count - 1})" : string.Empty;
+            LastErrorMessage = $"{FormatShortError(primary)}{extraCount}";
+            LastErrorToolTip = string.Join(
+                Environment.NewLine + Environment.NewLine,
+                errorRepos.Select(r => string.IsNullOrWhiteSpace(r.DiagnosticToolTip)
+                    ? $"{r.ShortName}: {r.StatusMessage ?? r.Status.ToString()}"
+                    : r.DiagnosticToolTip));
+        }
 
         if (IsSyncing)
         {
@@ -254,6 +278,18 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         StatusSummary = $"{timePart}Репо: {Repositories.Count} • Событий: {Activities.Count}";
     }
 
+    private static string FormatShortError(RepositoryStatusItemViewModel repo)
+    {
+        return repo.Status switch
+        {
+            RepositoryStatus.NetworkError => $"{repo.ShortName}: нет сети / таймаут",
+            RepositoryStatus.RateLimited => $"{repo.ShortName}: лимит API (добавьте токен в ⚙)",
+            RepositoryStatus.Unauthorized => $"{repo.ShortName}: ошибка токена (проверьте ⚙)",
+            RepositoryStatus.NotFound => $"{repo.ShortName}: не найден (404)",
+            _ => $"{repo.ShortName}: {repo.StatusMessage ?? repo.Status.ToString()}"
+        };
+    }
+
     private void RunOnUiThread(Action action)
     {
         if (_dispatcher is null || _dispatcher.CheckAccess())
@@ -270,7 +306,11 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         if (parameter is not ActivityItem item || !Uri.TryCreate(item.Url, UriKind.Absolute, out Uri? uri)) return;
         if (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) return;
         try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); }
-        catch (Exception ex) { LastErrorMessage = $"Ошибка открытия ссылки: {ex.Message}"; }
+        catch (Exception ex)
+        {
+            LastErrorMessage = $"Ошибка открытия ссылки: {ex.Message}";
+            LastErrorToolTip = ex.Message;
+        }
     }
 
     public void Dispose()
