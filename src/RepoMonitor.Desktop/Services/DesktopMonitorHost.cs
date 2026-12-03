@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Threading;
 using System.Threading.Tasks;
 using RepoMonitor.Core.Abstractions;
@@ -13,8 +14,12 @@ namespace RepoMonitor.Desktop.Services;
 
 public sealed class DesktopMonitorHost : IDisposable
 {
+    private static readonly TimeSpan NetworkRecoveryDelay = TimeSpan.FromSeconds(2);
+
     private readonly HttpClient _httpClient;
     private readonly RepositoryMonitorEngine _engine;
+    private CancellationTokenSource? _networkRecoveryCts;
+    private volatile bool _isRunning;
     private bool _disposed;
 
     public DesktopMonitorHost()
@@ -39,6 +44,7 @@ public sealed class DesktopMonitorHost : IDisposable
         _engine.SyncStateChanged += OnEngineSyncStateChanged;
         _engine.RepositoryStatusChanged += OnEngineRepositoryStatusChanged;
         _engine.ActivitiesAdded += OnEngineActivitiesAdded;
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
     }
 
     public AppConfig CurrentConfig { get; private set; } = new();
@@ -62,6 +68,7 @@ public sealed class DesktopMonitorHost : IDisposable
     public void Start()
     {
         ThrowIfDisposed();
+        _isRunning = true;
         _engine.Start();
     }
 
@@ -72,6 +79,8 @@ public sealed class DesktopMonitorHost : IDisposable
             return;
         }
 
+        _isRunning = false;
+        CancelPendingNetworkRecovery();
         _engine.Stop();
     }
 
@@ -88,6 +97,60 @@ public sealed class DesktopMonitorHost : IDisposable
     public IReadOnlyList<TrackedRepository> GetRepositories() => _engine.GetRepositories();
 
     public IReadOnlyList<ActivityItem> GetActivities() => _engine.GetActivities();
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (_disposed || !_isRunning || !e.IsAvailable)
+        {
+            return;
+        }
+
+        _ = ScheduleNetworkRecoveryRefreshAsync();
+    }
+
+    private async Task ScheduleNetworkRecoveryRefreshAsync()
+    {
+        CancellationTokenSource nextCts = new();
+        CancellationTokenSource? previousCts = Interlocked.Exchange(ref _networkRecoveryCts, nextCts);
+        if (previousCts is not null)
+        {
+            try { previousCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            previousCts.Dispose();
+        }
+
+        CancellationToken token = nextCts.Token;
+        try
+        {
+            await Task.Delay(NetworkRecoveryDelay, token).ConfigureAwait(false);
+            if (_disposed || !_isRunning || token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            await _engine.TriggerRefreshAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+            // Ошибки повторного опроса уже отражаются через статусы репозиториев в движке.
+        }
+    }
+
+    private void CancelPendingNetworkRecovery()
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _networkRecoveryCts, null);
+        if (cts is null)
+        {
+            return;
+        }
+
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+        cts.Dispose();
+    }
 
     private void OnEngineSyncStateChanged(object? sender, bool isSyncing)
         => SyncStateChanged?.Invoke(this, isSyncing);
@@ -114,6 +177,9 @@ public sealed class DesktopMonitorHost : IDisposable
         }
 
         _disposed = true;
+        _isRunning = false;
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+        CancelPendingNetworkRecovery();
         _engine.SyncStateChanged -= OnEngineSyncStateChanged;
         _engine.RepositoryStatusChanged -= OnEngineRepositoryStatusChanged;
         _engine.ActivitiesAdded -= OnEngineActivitiesAdded;
